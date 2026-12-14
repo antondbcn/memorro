@@ -20,6 +20,9 @@ const EVAL_ACCEPT_THRESHOLD = 0.95;  // similitud mínima para "Aceptada"
 const EVAL_FAIL_THRESHOLD   = 0.75;  // por debajo de esto, "Equivocada"
 const LS_EVAL_MODE_PREFIX   = "flashcards.evalMode.";
 
+// Idioma de la locución para texto en alfabeto latino sin pistas (ver detectSpeechLang).
+const DEFAULT_SPEECH_LANG = "es-ES";
+
 // Baraja virtual "Todas": agrupa las tarjetas de todas las barajas visibles
 // del usuario. No existe en Firestore. Se identifica internamente con una
 // clave que no puede colisionar con el nombre de una baraja real.
@@ -74,6 +77,40 @@ function levenshteinDistance(a, b) {
 // NO toca mayúsculas, acentos, diéresis ni signos.
 function normalizeEvalText(str) {
   return str.trim().replace(/\s+/g, " ");
+}
+
+// Separa el texto principal del accesorio: lo que va entre paréntesis (en
+// cualquier posición) es accesorio.  "partir (dividir)" → { main: "partir", note: "dividir" }
+// Si hay varios grupos, las notas se unen con " · ". Si el texto es solo
+// paréntesis, se deja entero como principal para no quedarse sin nada.
+function splitCardText(str) {
+  const notes = [];
+  const main = str
+    .replace(/\(([^()]*)\)/g, (_, inner) => {
+      const n = inner.trim();
+      if (n) notes.push(n);
+      return " ";
+    })
+    .replace(/\s+/g, " ")
+    .trim();
+  if (!main) return { main: str.trim(), note: "" };
+  return { main, note: notes.join(" · ") };
+}
+
+// El navegador no detecta el idioma por sí solo: se deduce del alfabeto.
+// Texto latino sin diacríticos distintivos → DEFAULT_SPEECH_LANG.
+function detectSpeechLang(text) {
+  if (/[\u3040-\u30ff]/.test(text))              return "ja-JP"; // kana
+  if (/[\uac00-\ud7af\u1100-\u11ff]/.test(text)) return "ko-KR"; // hangul
+  if (/[\u3400-\u9fff]/.test(text))              return "zh-CN"; // solo hanzi/kanji
+  if (/[\u0400-\u04ff]/.test(text))              return "ru-RU";
+  if (/[\u0370-\u03ff]/.test(text))              return "el-GR";
+  if (/[\u0590-\u05ff]/.test(text))              return "he-IL";
+  if (/[\u0600-\u06ff]/.test(text))              return "ar-SA";
+  if (/[\u0e00-\u0e7f]/.test(text))              return "th-TH";
+  if (/[äöüß]/i.test(text))                      return "de-DE";
+  if (/[ñ¿¡]/i.test(text))                       return "es-ES";
+  return DEFAULT_SPEECH_LANG;
 }
 
 // ═══════════════════════════════════════════════════════════════════════════
@@ -505,6 +542,17 @@ class App {
       const mode = this._currentEvalMode();
       if (mode === "auto") return; // en modo auto no hay volteo por tap
       if (!this.$cardFlipper.classList.contains("flipped")) this._flipCard();
+    });
+
+    // Botones de locución (uno por cara): leen el texto principal de su cara
+    document.querySelectorAll(".speak-btn").forEach(btn => {
+      // que ni el volteo ni el swipe de la tarjeta se disparen desde el botón
+      ["mousedown", "touchstart"].forEach(ev =>
+        btn.addEventListener(ev, (e) => e.stopPropagation(), { passive: true }));
+      btn.addEventListener("click", (e) => {
+        e.stopPropagation();
+        this._speak(btn.parentElement.querySelector("p").dataset.speak);
+      });
     });
 
     this.$progressPie.addEventListener("click", (e) => {
@@ -1147,6 +1195,9 @@ class App {
   //  VIEW: REVIEW
   // ═══════════════════════════════════════════════════════════════════════
   _renderReview() {
+    // Corta cualquier locución en curso al cambiar de tarjeta
+    if ("speechSynthesis" in window) speechSynthesis.cancel();
+
     this.$cardFlipper.classList.remove("flipped");
     this.$ratingArea.classList.add("hidden");
     this.$reviewLoading.classList.add("hidden");
@@ -1171,8 +1222,8 @@ class App {
     }
 
     this.$reviewWaiting.classList.add("hidden");
-    this.$cardFrontText.textContent = card.front;
-    this.$cardBackText.textContent  = card.back;
+    this._setFaceText(this.$cardFrontText, card.front);
+    this._setFaceText(this.$cardBackText,  card.back);
      this._renderProgressPie(card);
 
     // En la baraja virtual, muestra la baraja de origen de la tarjeta
@@ -1199,7 +1250,7 @@ class App {
   }
 
   _renderEvalArea(card) {
-    this.$cardFrontText.textContent = card.front;
+    this._setFaceText(this.$cardFrontText, card.front);
     this.$evalInput.value = "";
     this.$evalInput.disabled = false;
     this.$evalInputWrap.classList.remove("eval-correct", "eval-partial", "eval-wrong");
@@ -1217,10 +1268,12 @@ class App {
     const card = this._session.currentCard;
     if (!card) return;
 
-    const typed = normalizeEvalText(this.$evalInput.value);
+    // Solo cuenta la parte principal: lo que va entre paréntesis se ignora
+    // tanto en lo escrito como en la respuesta esperada.
+    const typed = normalizeEvalText(splitCardText(this.$evalInput.value).main);
     if (!typed) return; // input vacío: no hace nada, según lo acordado
 
-    const expected = normalizeEvalText(card.back);
+    const expected = normalizeEvalText(splitCardText(card.back).main);
     const distance = levenshteinDistance(typed, expected);
     const similarity = expected.length === 0 ? 1 : 1 - (distance / expected.length);
 
@@ -1233,8 +1286,8 @@ class App {
       resultClass = "eval-partial"; resultKind = "repeat";
     }
 
-    // Feedback visual: arriba se muestra la solución, abajo lo escrito
-    this.$cardFrontText.textContent = card.back;
+    // Feedback visual: arriba se muestra la solución (con su nota), abajo lo escrito
+    this._setFaceText(this.$cardFrontText, card.back);
     this.$evalInputWrap.classList.add(resultClass);
     this.$evalSubmit.classList.add("eval-submit-next", resultClass);
     this.$evalInput.disabled = true;
@@ -1547,8 +1600,8 @@ async _rateCard(success) {
       // sincroniza el texto visible sin relanzar _renderReview (evita
       // que se voltee o se elija otra tarjeta de golpe).
       if (this._session.currentCard && this._session.currentCard.id === this._editingCard.id) {
-        this.$cardFrontText.textContent = this._editingCard.front;
-        this.$cardBackText.textContent  = this._editingCard.back;
+        this._setFaceText(this.$cardFrontText, this._editingCard.front);
+        this._setFaceText(this.$cardBackText,  this._editingCard.back);
       }
 
       this._closeModal();
@@ -1768,6 +1821,25 @@ async _addCard() {
       .replace(/</g, "&lt;")
       .replace(/>/g, "&gt;")
       .replace(/"/g, "&quot;");
+  }
+
+  // Escribe el texto de una cara: parte principal + nota accesoria (entre
+  // paréntesis en el original) en una línea aparte. Guarda el texto principal
+  // en data-speak para el botón de locución.
+  _setFaceText($el, text) {
+    const { main, note } = splitCardText(text);
+    $el.innerHTML = `<span class="face-main">${this._esc(main)}</span>`
+      + (note ? `<span class="face-note">${this._esc(note)}</span>` : "");
+    $el.dataset.speak = main;
+  }
+
+  // Locución con la voz del navegador; el idioma se deduce del propio texto.
+  _speak(text) {
+    if (!text || !("speechSynthesis" in window)) return;
+    speechSynthesis.cancel();
+    const u = new SpeechSynthesisUtterance(text);
+    u.lang = detectSpeechLang(text);
+    speechSynthesis.speak(u);
   }
 }
 
